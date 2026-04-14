@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright 2026 JASPAR
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Build Yocto Image/SDK
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Github Release tag'
+        required: true
+        type: string
+      ref:
+        description: 'Git reference for actions/checkout'
+        required: false
+        type: string
+    outputs:
+      srcrev_lists:
+        description: 'List of source revisions used in the build'
+        value: ${{ jobs.build.outputs.srcrev_lists }}
+
+jobs:
+  build:
+    runs-on: [self-hosted, Linux, X64, yocto-builder]
+    permissions:
+      contents: write
+    outputs:
+      srcrev_lists: ${{ steps.get-srcrev.outputs.srcrev_lists }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          # To access private repositories. Job spends long time, so Github App token will expire.
+          token: ${{ secrets.GH_PAT }}
+          clean: true
+          fetch-depth: 0  # Fetch all history for all branches and tags
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup git config
+        run: |
+          # Set up git config to use the GitHub token for authentication
+          # because repo does not read actions/checkout's auth helper.
+          git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "https://github.com/"
+
+      - name: Build Yocto Image/SDK
+        run: |
+          # remove cache lockfile
+          rm -rf "${{ secrets.YOCTO_TMP_DIR_RASP }}/cache/*.lock"
+          # clean previous build
+          rm -rf build
+          mkdir build
+          cd build
+          # Use local HEAD
+          ./../scripts/yocto_fetch.sh -l
+          ./../scripts/yocto_setup_buildenv.sh --rm-work
+
+          source poky/oe-init-build-env
+          # change DL_DIR, SSTATE_DIR, and TMPDIR to a shared directory
+          echo "DL_DIR = \"${{ secrets.YOCTO_DL_DIR }}\"" >> conf/local.conf
+          echo "SSTATE_DIR = \"${{ secrets.YOCTO_SSTATE_DIR }}\"" >> conf/local.conf
+          echo "TMPDIR = \"${{ secrets.YOCTO_TMP_DIR_RASP }}\"" >> conf/local.conf
+
+          # remove the build cache because this package build is unstable
+          bitbake -c cleanall yoriito-emergency-app
+
+          # build the image
+          bitbake core-image-weston
+
+          # build the SDK
+          bitbake core-image-weston -c populate_sdk
+
+      - name: Get source revisions
+        id: get-srcrev
+        run: |
+          NOTES=$(bash scripts/create_srcrev_summary.sh \
+            build/meta-yoriito \
+            build/meta-yoriito-tutorial)
+          echo "$NOTES"
+          {
+            echo "srcrev_lists<<EOF"
+            echo "$NOTES"
+            echo "EOF"
+          } >> $GITHUB_OUTPUT
+
+      - name: Archive build artifacts
+        run: |
+          ./scripts/yocto_archive.sh \
+            --machine raspberrypi4-64 \
+            --tmp-dir "${{ secrets.YOCTO_TMP_DIR_RASP }}"
+
+      - name: Upload artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: |
+            yocto-raspberrypi4-64.tar.gz
+            poky-glibc-x86_64-core-image-weston-cortexa72-raspberrypi4-64-toolchain-*.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: cleanup
+        if: always()
+        run: |
+          # remove the git config auth helper
+          git config --global --unset url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf

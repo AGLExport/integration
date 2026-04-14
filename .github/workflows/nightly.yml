@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright 2026 JASPAR
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Nightly
+
+on:
+  schedule:
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  update-manifest:
+    uses: ./.github/workflows/_manifest-update.yml
+    with:
+      manifest_file: 'default.xml'
+      target_paths: 'meta-yoriito meta-yoriito-tutorial'
+    secrets: inherit
+
+  tag:
+    needs: update-manifest
+    if: needs.update-manifest.outputs.has_updates == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      date_tag: ${{ steps.tag.outputs.date_tag }}
+    steps:
+      - name: Generate Github App Token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          ref: ${{ needs.update-manifest.outputs.ref || github.sha }}
+
+      - name: Create date tag and bump nightly
+        id: tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # push with Github App Token right
+          git tag -f nightly
+          git push -f origin nightly
+
+          DATE_TAG="nightly-$(date +'%Y%m%d')"
+          echo "date_tag=$DATE_TAG" >> $GITHUB_OUTPUT
+
+  build-yocto:
+    needs: [tag, update-manifest]
+    if: needs.tag.outputs.date_tag != ''
+    uses: ./.github/workflows/_yocto-build.yml
+    with:
+      tag: ${{ needs.tag.outputs.date_tag }}
+      ref: ${{ needs.update-manifest.outputs.ref || github.sha }}
+    secrets: inherit
+
+  build-devcontainer:
+    needs: tag
+    if: needs.tag.outputs.date_tag != ''
+    uses: ./.github/workflows/_devcontainer-build.yml
+    with:
+      tag: ${{ needs.tag.outputs.date_tag }}
+      push_latest: false
+      push_nightly: true
+      suffix: ${{ vars.REPO_SUFFIX || '' }}
+    secrets: inherit
+
+  record-revisions:
+    needs: [tag, build-yocto, build-devcontainer]
+    uses: ./.github/workflows/_record-revisions.yml
+    with:
+      tag: ${{ needs.tag.outputs.date_tag }}
+      srcrev_lists: ${{ needs.build-yocto.outputs.srcrev_lists }}
+    secrets: inherit

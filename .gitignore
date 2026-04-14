@@ -1,0 +1,11 @@
+.repo
+poky
+downloads/*
+!downloads/README.md
+sstate-cache.*
+sstate-cache/*
+!sstate-cache/README.md
+assets/sdk.sh
+.vscode/
+.secrets
+.vars
