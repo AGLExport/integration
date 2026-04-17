@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright 2026 JASPAR
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Update Repo Manifest
+
+on:
+  workflow_call:
+    inputs:
+      target_paths:
+        description: >
+          Space-separated list of project paths to update (matches <project path="...">).
+          e.g. "repos/foo repos/bar"
+        type: string
+        required: true
+      manifest_file:
+        description: 'Path to the manifest file to update.'
+        required: false
+        type: string
+        default: 'default.xml'
+    outputs:
+      has_updates:
+        description: 'Indicates if there were any updates made to the manifest.'
+        value: ${{ jobs.update-manifest.outputs.has_updates }}
+      summary:
+        description: 'Summary of the changes made to the manifest.'
+        value: ${{ jobs.update-manifest.outputs.summary }}
+      ref:
+        description: 'revision ref after update.'
+        value: ${{ jobs.update-manifest.outputs.ref }}
+
+jobs:
+  update-manifest:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    outputs:
+      has_updates: ${{ steps.check.outputs.has_updates }}
+      summary: ${{ steps.check.outputs.summary }}
+      ref: ${{ steps.commit.outputs.ref }}
+
+    steps:
+      - name: Generate Github App Token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+
+      - name: Check manifest updates
+        id: check
+        run: |
+          OUTPUT="$(python3 scripts/update_repo.py \
+            "${{ inputs.manifest_file }}" \
+            ${{ inputs.target_paths }})"
+          echo "$OUTPUT"
+          SUMMARY=$(echo "$OUTPUT" | grep '^\[INFO\] Updating ' | sed 's/^\[INFO\] //')
+
+          if git diff --quiet "${{ inputs.manifest_file }}"; then
+            echo "No changes made to the manifest."
+            echo "has_updates=false" >> $GITHUB_OUTPUT
+          else
+            echo "Changes detected in the manifest."
+            echo "has_updates=true" >> $GITHUB_OUTPUT
+            {
+              echo "summary<<EOF"
+              echo "$SUMMARY"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit and push
+        id: commit
+        if: steps.check.outputs.has_updates == 'true'
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git add "${{ inputs.manifest_file }}"
+          git commit -m "chore: automatically update manifest [skip ci]
+
+          ${{ steps.check.outputs.summary }}"
+
+          # push with Github App Token
+          git push origin HEAD:${{ github.ref_name }}
+
+          # output the new ref
+          echo "ref=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT

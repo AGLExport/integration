@@ -1,0 +1,2 @@
+#!/bin/sh
+/usr/bin/kura --config-file-path /etc/yoriito/viss/config.yml

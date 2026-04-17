@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright 2026 JASPAR
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      initial-development:
+        description: 'Create an initial release'
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: 'Create a prerelease'
+        required: false
+        default: true
+        type: boolean
+      prerelease-suffix:
+        description: 'Suffix for the prerelease version'
+        required: false
+        default: 'rc'
+        type: string
+      tag-prefix:
+        description: 'Prefix for the release tag'
+        required: false
+        default: 'v'
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      release-created: ${{ steps.finalize.outputs.release-created }}
+      tag-name: ${{ steps.prepare.outputs.tag-name }}
+
+    steps:
+      - name: Generate Github App Token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_KEY }}
+          owner: ${{ github.repository_owner }}
+      
+      - uses: actions/checkout@v6
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          fetch-tags: true
+      
+      - name: Prepare Release
+        id: prepare
+        uses: yoriito/actions/semantic-release@main
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          phase: prepare
+          initial-development: ${{ github.event.inputs.initial-development || vars.INITIAL_DEVELOPMENT || true }}
+          prerelease: ${{ github.event.inputs.prerelease || vars.PRERELEASE || true }}
+          prerelease-suffix: ${{ github.event.inputs.prerelease-suffix || vars.PRERELEASE_SUFFIX || 'rc' }}
+          tag-prefix: ${{ github.event.inputs.tag-prefix || vars.TAG_PREFIX || 'v' }}
+
+      - name: Update VERSION file
+        if: steps.prepare.outputs.needs-release == 'true'
+        run: |
+          cat > VERSION <<EOF
+          VERSION=${{ steps.prepare.outputs.tag-name }}
+          VERSION_PREFIX=v
+          VERSION_CORE=${{ steps.prepare.outputs.version-core }}
+          PRERELEASE=${{ steps.prepare.outputs.is-prerelease }}
+          PRERELEASE_TAG=${{ inputs.prerelease-suffix || 'rc' }}
+          PRERELEASE_REV=${{ steps.prepare.outputs.prerelease-number }}
+          BUMP_TYPE=${{ steps.prepare.outputs.bump-type }}
+          EOF
+          git add VERSION
+          git diff --cached --quiet \
+            || git commit -m "chore: bump version to ${{ steps.prepare.outputs.tag-name }} [skip ci]" \
+            || echo "No changes to commit"
+
+      - name: Finalize Release
+        id: finalize
+        if: steps.prepare.outputs.needs-release == 'true'
+        uses: yoriito/actions/semantic-release@main
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          phase: finalize
+          finalize-version: ${{ steps.prepare.outputs.version }}
+          finalize-version-core: ${{ steps.prepare.outputs.version-core }}
+          finalize-tag-name: ${{ steps.prepare.outputs.tag-name }}
+          finalize-changelog: ${{ steps.prepare.outputs.changelog }}
+          finalize-is-prerelease: ${{ steps.prepare.outputs.is-prerelease }}
+
+      - name: Post job summary
+        if: always()
+        run: |
+          if [ "${{ steps.finalize.outputs.release-created }}" == 'true' ]; then
+            cat << EOF >> "${GITHUB_STEP_SUMMARY}"
+          ## Release Created
+          | Property    | Value |
+          |-------------|-------|
+          | Version     | ${{ steps.prepare.outputs.version }} |
+          | Tag         | ${{ steps.prepare.outputs.tag-name }} |
+          | Type        | ${{ steps.prepare.outputs.bump-type }} |
+          | Pre-release | ${{ steps.prepare.outputs.is-prerelease }} |
+          | Pre-release Tag | ${{ steps.prepare.outputs.prerelease-number }} |
+          EOF
+          else
+            cat << EOF >> "${GITHUB_STEP_SUMMARY}"
+          ## No Release Created
+          No conventional commits found since last release.
+          EOF
+          fi
